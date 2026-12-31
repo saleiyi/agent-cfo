@@ -90,13 +90,13 @@ const DEMO_PRESETS = [
 ];
 
 const PIPELINE_NODES = [
-  { step: 1, key: "cfo", nameEn: "Agent CFO", nameZh: "Agent CFO", roleEn: "Intent & Memory", roleZh: "意图与记忆" },
-  { step: 2, key: "scout", nameEn: "Scout Agent", nameZh: "Scout 侦察", roleEn: "Sandbox Scrape", roleZh: "沙箱寻源" },
-  { step: 3, key: "analyst", nameEn: "Analyst Agent", nameZh: "Analyst 核算", roleEn: "True TCO & ROI", roleZh: "真实 TCO" },
-  { step: 4, key: "auditor", nameEn: "Auditor Agent", nameZh: "Auditor 审计", roleEn: "Box + Sprites", roleZh: "政策与网关" },
-  { step: 5, key: "treasury", nameEn: "Treasury Agent", nameZh: "Treasury 司库", roleEn: "Budget Guard", roleZh: "预算铁律" },
-  { step: 6, key: "human", nameEn: "Human CFO", nameZh: "人类 CFO", roleEn: "Approval Gate", roleZh: "授权闸门" },
-  { step: 7, key: "box", nameEn: "Box Vault", nameZh: "Box 归档库", roleEn: "Signed Bundle", roleZh: "报告归档" },
+  { step: 1, traceStep: 1, nameEn: "Agent CFO", nameZh: "Agent CFO", roleEn: "Intent & Memory", roleZh: "意图与记忆", fn: "parse_intent()" },
+  { step: 2, traceStep: 3, nameEn: "Scout Agent", nameZh: "Scout 侦察", roleEn: "Sandbox Scrape", roleZh: "沙箱寻源", fn: "discover_vendors()" },
+  { step: 3, traceStep: 4, nameEn: "Analyst Agent", nameZh: "Analyst 核算", roleEn: "True TCO & ROI", roleZh: "真实 TCO", fn: "calculate_tco()" },
+  { step: 4, traceStep: 5, nameEn: "Auditor Agent", nameZh: "Auditor 审计", roleEn: "Box + Sprites", roleZh: "政策与网关", fn: "audit_policy_gateway()" },
+  { step: 5, traceStep: 6, nameEn: "Treasury Agent", nameZh: "Treasury 司库", roleEn: "Budget Guard", roleZh: "预算铁律", fn: "enforce_budget_po()" },
+  { step: 6, traceStep: 6, nameEn: "Human CFO", nameZh: "人类 CFO", roleEn: "Approval Gate", roleZh: "授权闸门", fn: "human_signature()" },
+  { step: 7, traceStep: 7, nameEn: "Box Vault", nameZh: "Box 归档库", roleEn: "Signed Bundle", roleZh: "报告归档", fn: "archive_to_box()" },
 ];
 
 export default function AgentCFODashboard() {
@@ -716,22 +716,19 @@ export default function AgentCFODashboard() {
 
           <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5">
             {PIPELINE_NODES.map((node) => {
-              const traceItem = activeTask?.cfo_summary?.tool_call_trace?.find(
-                (tc: any) => tc.step === node.step
-              );
               const isBlockedStep =
                 node.step === 6 &&
                 activeTask &&
                 activeTask.status?.startsWith("BLOCKED");
               const isReached = animStep >= node.step;
               const isCurrentAnim = animStep === node.step && animStep < 7;
-              const isSelected = selectedStage === node.step;
+              const isSelected = selectedStage === node.traceStep && selectedStage !== null;
 
               return (
                 <button
                   key={node.step}
                   onClick={() =>
-                    setSelectedStage(isSelected ? null : node.step)
+                    setSelectedStage(isSelected ? null : node.traceStep)
                   }
                   className={`relative text-left p-3 rounded-xl border transition-all overflow-hidden ${
                     isSelected
@@ -764,11 +761,9 @@ export default function AgentCFODashboard() {
                   <div className="text-[11px] text-slate-400 truncate">
                     {lang === "en" ? node.roleEn : node.roleZh}
                   </div>
-                  {traceItem && (
-                    <div className="mt-1.5 text-[10px] font-mono text-cyan-300/90 truncate">
-                      {traceItem.tool}()
-                    </div>
-                  )}
+                  <div className="mt-1.5 text-[10px] font-mono text-cyan-300/90 truncate">
+                    {node.fn}
+                  </div>
                 </button>
               );
             })}
@@ -840,36 +835,36 @@ export default function AgentCFODashboard() {
         )}
 
         {/* Workspace Navigation Tabs */}
-        <nav className="flex flex-wrap gap-2 border-b border-white/10 pb-3">
+        <nav className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 border-b border-white/10 pb-3.5">
           {[
             {
               id: "procure",
-              en: "1. Autonomous Procurement Console",
-              zh: "1. 智能采购与审批工作台",
+              en: "1. Procurement Console",
+              zh: "1. 智能采购与审批台",
               icon: Sparkles,
             },
             {
               id: "treasury",
-              en: "2. Treasury Caps & Agent Quotas",
-              zh: "2. 司库预算与 Agent 权限矩阵",
+              en: "2. Treasury & Quotas",
+              zh: "2. 司库预算与权限",
               icon: Wallet,
             },
             {
               id: "box",
-              en: "3. Box Policy Vault & Invoice AI",
-              zh: "3. Box 政策库与发票智能排雷",
+              en: "3. Box Vault & Invoice AI",
+              zh: "3. Box 政策与发票 AI",
               icon: FileText,
             },
             {
               id: "sprites",
-              en: "4. Fly.io Sprites Gateway & Memory",
-              zh: "4. Sprites 零信任网关与向量记忆",
+              en: "4. Sprites Gateway & Memory",
+              zh: "4. Sprites 网关与记忆",
               icon: Cpu,
             },
             {
               id: "audit",
-              en: "5. SHA-256 Tamper-Evident Ledger",
-              zh: "5. SHA-256 防篡改审计账本",
+              en: "5. SHA-256 Audit Ledger",
+              zh: "5. SHA-256 审计总账",
               icon: Terminal,
             },
           ].map((tab) => {
@@ -879,14 +874,14 @@ export default function AgentCFODashboard() {
               <button
                 key={tab.id}
                 onClick={() => setActiveTab(tab.id as any)}
-                className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-semibold transition-all ${
+                className={`inline-flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition-all ${
                   active
-                    ? "bg-gradient-to-r from-emerald-400 to-cyan-400 text-slate-950 shadow-[0_0_20px_rgba(16,185,129,0.3)]"
-                    : "bg-slate-900/80 text-slate-300 hover:bg-slate-800 hover:text-white border border-white/10"
+                    ? "bg-emerald-600 text-white border border-emerald-300/60 shadow-[0_0_22px_rgba(16,185,129,0.45)]"
+                    : "bg-slate-900/85 text-slate-300 hover:bg-slate-800 hover:text-white border border-white/10"
                 }`}
               >
-                <Icon className="w-4 h-4" />
-                {lang === "en" ? tab.en : tab.zh}
+                <Icon className="w-4 h-4 shrink-0" />
+                <span className="truncate">{lang === "en" ? tab.en : tab.zh}</span>
               </button>
             );
           })}
@@ -926,7 +921,7 @@ export default function AgentCFODashboard() {
                   <button
                     onClick={() => executeProcurement(promptInput, false)}
                     disabled={loadingWorkflow}
-                    className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-r from-emerald-400 to-cyan-400 hover:from-emerald-300 hover:to-cyan-300 disabled:opacity-50 text-slate-950 font-bold text-sm transition shadow-[0_0_20px_rgba(16,185,129,0.25)]"
+                    className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white border border-emerald-300/50 font-bold text-sm transition shadow-[0_0_20px_rgba(16,185,129,0.35)]"
                   >
                     {loadingWorkflow ? (
                       <RefreshCw className="w-4 h-4 animate-spin" />
@@ -1232,7 +1227,7 @@ export default function AgentCFODashboard() {
                                   )
                                 }
                                 disabled={decidingPo}
-                                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-emerald-400 to-teal-400 hover:from-emerald-300 hover:to-teal-300 text-slate-950 font-extrabold text-xs sm:text-sm transition shadow-[0_0_20px_rgba(16,185,129,0.35)]"
+                                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white border border-emerald-300/60 font-extrabold text-xs sm:text-sm transition shadow-[0_0_20px_rgba(16,185,129,0.4)]"
                               >
                                 <CheckCircle2 className="w-4 h-4" />
                                 {t(
@@ -1397,7 +1392,7 @@ export default function AgentCFODashboard() {
                                     · {v.plan}
                                   </span>
                                   {isRecommended ? (
-                                    <span className="text-[10px] font-extrabold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-gradient-to-r from-emerald-400 to-cyan-400 text-slate-950">
+                                    <span className="text-[10px] font-extrabold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-emerald-600 text-white border border-emerald-300/50 shadow-sm">
                                       {t("★ CFO RECOMMENDED", "★ CFO 最优推荐")}
                                     </span>
                                   ) : v.policy_compliant ? (

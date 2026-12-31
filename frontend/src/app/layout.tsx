@@ -19,6 +19,7 @@ export default function RootLayout({
     <html lang="en" translate="no" className="notranslate dark">
       <head>
         <meta name="google" content="notranslate" />
+        <meta name="color-scheme" content="dark" />
       </head>
       <body className="min-h-screen antialiased selection:bg-emerald-500/30 selection:text-emerald-200">
         {children}
