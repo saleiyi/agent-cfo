@@ -202,7 +202,7 @@ def test_box_adapter_and_outbox_readback(client: TestClient) -> None:
             fid = path.split("/2.0/files/")[1]
             meta = box_files[fid]
             return httpx.Response(200, json={"id": fid, "name": meta["name"], "file_version": {"id": meta["version"]}})
-        if request.method == "POST" and path.endswith("/api/2.0/files/content"):
+        if request.method == "POST" and path.endswith("/upload/files/content"):
             state["uploaded_seq"] += 1
             fid = f"up-{state['uploaded_seq']}"
             # Extract uploaded file bytes from multipart body roughly for exact readback

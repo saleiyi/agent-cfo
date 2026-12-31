@@ -554,15 +554,24 @@ def sync_artifact_to_box(artifact_id: str, workspace_id: str = "demo") -> Dict[s
     gw = box_conn["gateway_base_url"].rstrip("/")
     media = "application/json" if art["local_filename"].endswith(".json") else "text/markdown"
     try:
-        with _make_http_client(timeout=10.0) as client:
+        with _make_http_client(timeout=15.0) as client:
             attrs = json.dumps({"name": art["local_filename"], "parent": {"id": "0"}})
             files = {
                 "attributes": (None, attrs, "application/json"),
                 "file": (art["local_filename"], raw_bytes, media),
             }
-            up_r = client.post(f"{gw}/api/2.0/files/content", files=files)
+            # Official Fly.io Sprites Box Gateway upload endpoint: /upload/files/content
+            up_r = client.post(f"{gw}/upload/files/content", files=files)
+            if up_r.status_code == 409:
+                # File already exists in Box — upload a new version to existing file_id cleanly
+                conflict_id = ((up_r.json().get("context_info") or {}).get("conflicts") or {}).get("id")
+                if conflict_id:
+                    up_r = client.post(
+                        f"{gw}/upload/files/{conflict_id}/content",
+                        files={"file": (art["local_filename"], raw_bytes, media)},
+                    )
             if up_r.status_code not in (200, 201):
-                raise RuntimeError(f"Box upload failed with HTTP {up_r.status_code}")
+                raise RuntimeError(f"Box upload failed with HTTP {up_r.status_code}: {up_r.text[:160]}")
             entries = up_r.json().get("entries", [])
             if not entries:
                 raise RuntimeError("Box upload returned no file entry.")
