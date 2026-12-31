@@ -249,6 +249,47 @@ def init_db() -> None:
             """
         )
 
+        # Migrate legacy V1.0 treasury_config if it still carries CHECK (id = 1)
+        tbl_sql_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='treasury_config'"
+        ).fetchone()
+        if tbl_sql_row and "CHECK (id = 1)" in (tbl_sql_row["sql"] or ""):
+            conn.executescript(
+                """
+                CREATE TABLE treasury_config_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    workspace_id TEXT NOT NULL UNIQUE DEFAULT 'demo',
+                    currency TEXT NOT NULL DEFAULT 'USD',
+                    period TEXT NOT NULL DEFAULT '2027-01',
+                    monthly_budget_limit REAL NOT NULL DEFAULT 500.0,
+                    single_tx_limit REAL NOT NULL DEFAULT 250.0,
+                    reserved_spend REAL NOT NULL DEFAULT 0.0,
+                    monthly_budget_minor INTEGER NOT NULL DEFAULT 50000,
+                    single_tx_limit_minor INTEGER NOT NULL DEFAULT 25000,
+                    reserved_minor INTEGER NOT NULL DEFAULT 0,
+                    require_human_approval INTEGER NOT NULL DEFAULT 1,
+                    strict_invoice_default INTEGER NOT NULL DEFAULT 1,
+                    no_lockin_default INTEGER NOT NULL DEFAULT 1,
+                    revision INTEGER NOT NULL DEFAULT 1,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO treasury_config_new (
+                    workspace_id, currency, period, monthly_budget_limit, single_tx_limit, reserved_spend,
+                    monthly_budget_minor, single_tx_limit_minor, reserved_minor,
+                    require_human_approval, strict_invoice_default, no_lockin_default, revision, updated_at
+                )
+                SELECT
+                    'demo', 'USD', '2027-01', monthly_budget_limit, single_tx_limit, reserved_spend,
+                    CAST(ROUND(monthly_budget_limit * 100) AS INTEGER),
+                    CAST(ROUND(single_tx_limit * 100) AS INTEGER),
+                    CAST(ROUND(reserved_spend * 100) AS INTEGER),
+                    require_human_approval, strict_invoice_default, no_lockin_default, 1, updated_at
+                FROM treasury_config;
+                DROP TABLE treasury_config;
+                ALTER TABLE treasury_config_new RENAME TO treasury_config;
+                """
+            )
+
         # Safe backward-compatible migrations for existing V1.0 tables
         _ensure_column(conn, "treasury_config", "workspace_id", "TEXT NOT NULL DEFAULT 'demo'")
         _ensure_column(conn, "treasury_config", "currency", "TEXT NOT NULL DEFAULT 'USD'")
