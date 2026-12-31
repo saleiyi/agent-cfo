@@ -571,34 +571,34 @@ export default function AgentCFODashboard() {
       </div>
 
       {/* Top Command Header */}
-      <header className="sticky top-0 z-30 border-b border-white/10 bg-[#050918]/85 backdrop-blur-xl">
-        <div className="max-w-[1380px] mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-emerald-400 via-teal-400 to-cyan-500 p-[1px] shadow-[0_0_20px_rgba(16,185,129,0.3)]">
+      <header className="sticky top-0 z-30 border-b border-white/10 bg-[#050918]/90 backdrop-blur-xl">
+        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-2.5 flex flex-wrap lg:flex-nowrap items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2.5 shrink-0">
+            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-emerald-400 via-teal-400 to-cyan-500 p-[1px] shadow-[0_0_16px_rgba(16,185,129,0.3)]">
               <div className="w-full h-full rounded-[11px] bg-slate-950/90 flex items-center justify-center">
-                <ShieldCheck className="w-5 h-5 text-emerald-300" />
+                <ShieldCheck className="w-4.5 h-4.5 text-emerald-300" />
               </div>
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <h1 className="text-lg font-extrabold tracking-tight text-white">
+                <h1 className="text-base font-extrabold tracking-tight text-white">
                   Agent CFO
                 </h1>
-                <span className="text-[10px] font-bold uppercase tracking-widest px-2 py-0.5 rounded bg-violet-500/20 text-violet-200 border border-violet-400/30">
-                  V1.1 · Isolated Demo
+                <span className="text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-200 border border-violet-400/30">
+                  V1.1 Demo
                 </span>
               </div>
-              <p className="text-xs text-slate-400">
-                Financial governance, budget guardrails & tamper-evident audit for AI agents.
+              <p className="hidden xl:block text-[11px] text-slate-400">
+                Financial governance & tamper-evident audit for AI agents
               </p>
             </div>
           </div>
 
           {/* 3 Primary Navigation Tabs */}
-          <nav className="flex items-center gap-1.5 bg-slate-900/90 p-1 rounded-xl border border-white/10">
+          <nav className="flex items-center gap-1 bg-slate-900/90 p-1 rounded-xl border border-white/10 shrink-0">
             {[
-              { id: "procure", label: "Procurement & Approval", icon: Sparkles },
-              { id: "box", label: "Box Policy & Invoices", icon: FileText },
+              { id: "procure", label: "Procurement", icon: Sparkles },
+              { id: "box", label: "Box & Invoices", icon: FileText },
               { id: "governance", label: "Treasury & Audit", icon: Terminal },
             ].map((tab) => {
               const Icon = tab.icon;
@@ -607,7 +607,7 @@ export default function AgentCFODashboard() {
                 <button
                   key={tab.id}
                   onClick={() => setActiveTab(tab.id as any)}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition ${
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition whitespace-nowrap ${
                     active
                       ? "bg-emerald-600 text-white shadow-[0_0_14px_rgba(16,185,129,0.4)]"
                       : "text-slate-300 hover:text-white hover:bg-slate-800"
@@ -621,8 +621,8 @@ export default function AgentCFODashboard() {
           </nav>
 
           {/* Role Switcher (FE-11) + Live Sprites Probe + CSV */}
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-slate-200">
+          <div className="flex items-center gap-1.5 text-xs shrink-0">
+            <label className="inline-flex items-center gap-1 px-2 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-slate-200">
               <UserCheck className="w-3.5 h-3.5 text-emerald-400" />
               <select
                 aria-label="Active RBAC Role"
@@ -632,7 +632,7 @@ export default function AgentCFODashboard() {
               >
                 {DEMO_ROLES.map((r) => (
                   <option key={r} value={r} className="bg-slate-900">
-                    Role: {r}
+                    {r}
                   </option>
                 ))}
               </select>
@@ -641,19 +641,19 @@ export default function AgentCFODashboard() {
             <button
               onClick={() => handleLiveSpritesProbe(true)}
               disabled={probing}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-violet-600/25 hover:bg-violet-500/35 border border-violet-400/40 text-violet-100 font-semibold transition"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-violet-600/25 hover:bg-violet-500/35 border border-violet-400/40 text-violet-100 font-semibold transition whitespace-nowrap"
             >
               <Zap className={`w-3.5 h-3.5 text-amber-300 ${probing ? "animate-bounce" : ""}`} />
               <span>
                 {probing
                   ? "Probing..."
-                  : `Sprites (${connectors?.connected_count ?? 1} Live)`}
+                  : `Sprites (${connectors?.connected_count ?? 1})`}
               </span>
             </button>
 
             <a
               href={`${API_BASE}/api/reports/export.csv`}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 font-medium transition"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 font-medium transition"
             >
               <Download className="w-3.5 h-3.5 text-cyan-400" />
               <span>CSV</span>
