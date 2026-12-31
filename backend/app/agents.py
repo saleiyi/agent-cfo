@@ -4,10 +4,18 @@ import math
 import re
 import uuid
 from collections import Counter
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional, Tuple
 
 from .catalog import VENDOR_CATALOG, detect_prompt_injection, sanitize_untrusted_vendor_data
-from .database import append_audit_log, get_db, utc_now_iso
+from .database import (
+    append_audit_log,
+    ensure_workspace_treasury,
+    get_db,
+    minor_to_usd,
+    usd_to_minor,
+    utc_now_iso,
+)
 from .sprites_bridge import (
     archive_procurement_bundle_to_box,
     create_sprite_checkpoint_if_available,
@@ -15,6 +23,9 @@ from .sprites_bridge import (
     probe_live_connector_audit,
     read_active_policy,
 )
+
+SUPPORTED_CURRENCIES = {"USD"}
+UNSUPPORTED_CURRENCY_RE = re.compile(r"\b(EUR|GBP|JPY|CNY|BTC|ETH|AUD|CAD)\b|[€£¥]", re.IGNORECASE)
 
 
 def _tokenize(text: str) -> List[str]:
@@ -31,10 +42,13 @@ def _cosine_similarity(c1: Counter, c2: Counter) -> float:
     return round(num / (math.sqrt(den1) * math.sqrt(den2)), 3)
 
 
-def search_vector_memory(query: str, top_k: int = 3) -> List[Dict[str, Any]]:
+def search_vector_memory(query: str, workspace_id: str = "demo", top_k: int = 3) -> List[Dict[str, Any]]:
     q_vec = Counter(_tokenize(query))
     with get_db() as conn:
-        rows = conn.execute("SELECT * FROM memory_entries ORDER BY id DESC LIMIT 100").fetchall()
+        rows = conn.execute(
+            "SELECT * FROM memory_entries WHERE workspace_id = ? ORDER BY id DESC LIMIT 100",
+            (workspace_id,),
+        ).fetchall()
     scored = []
     for r in rows:
         toks = Counter(json.loads(r["tokens_json"]))
@@ -64,129 +78,185 @@ def store_vector_memory(
     vendor_name: Optional[str],
     monthly_cost_usd: float,
     outcome: str,
+    workspace_id: str = "demo",
     conn=None,
 ) -> None:
     toks = dict(Counter(_tokenize(f"{summary_text} {category} {vendor_name or ''} {outcome}")))
     sql = """
-        INSERT INTO memory_entries (task_id, summary_text, category, vendor_name, monthly_cost_usd, outcome, tokens_json, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO memory_entries (
+            workspace_id, task_id, summary_text, category, vendor_name, monthly_cost_usd, outcome, tokens_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     """
-    params = (task_id, summary_text, category, vendor_name, monthly_cost_usd, outcome, json.dumps(toks), utc_now_iso())
+    params = (workspace_id, task_id, summary_text, category, vendor_name, monthly_cost_usd, outcome, json.dumps(toks), utc_now_iso())
     if conn is not None:
         conn.execute(sql, params)
     else:
-        with get_db() as c:
+        with get_db(immediate=True) as c:
             c.execute(sql, params)
 
 
+def _dynamic_headline(status: str, po: Optional[Dict[str, Any]], treasury_decision: Dict[str, Any]) -> str:
+    """OBS-11 / FE-04 FIX: Headline always reflects the live authoritative server state."""
+    if po:
+        v = po["vendor_name"]
+        plan = po["plan_name"]
+        cost = po["monthly_cost_usd"]
+        if status in ("APPROVED_RESERVED", "APPROVED"):
+            return f"Approved (Demo Budget Reserved): {v} ({plan}) at ${cost:.2f}/mo"
+        if status == "REJECTED":
+            return f"Rejected Requisition: {v} ({plan}) — $0.00 Committed"
+        if status == "REVOKED":
+            return f"Authorization Revoked: {v} ({plan}) — Budget Released"
+        if status == "PENDING_APPROVAL":
+            return f"Recommend {v} ({plan}) at ${cost:.2f}/mo — Awaiting Human CFO Approval"
+    code = treasury_decision.get("decision_code") or status
+    if status == "NEEDS_CLARIFICATION":
+        return "Clarification Required Before Procurement Evaluation"
+    return f"Procurement Blocked by Financial Guardrail ({code})"
+
+
 class AgentCFO:
-    """1. Agent CFO — Central Orchestrator & Intent Parser."""
+    """1. Agent CFO — Deterministic Structured Intent Parser (CORE-01 & AGENT-02)."""
 
     CATEGORY_KEYWORDS: List[Tuple[str, str, List[str]]] = [
-        ("vector_db", "Vector Database & Semantic Memory", ["vector", "pinecone", "qdrant", "milvus", "embedding db", "rag database", "向量"]),
-        ("voice_ai", "Speech, Voice & Audio AI API", ["voice", "speech", "tts", "stt", "audio", "deepgram", "transcri", "语音"]),
-        ("gpu_compute", "Dedicated GPU & Cloud Compute Cluster", ["gpu", "a100", "h100", "l40", "training cluster", "dedicated compute", "算力", "显卡"]),
-        ("storage_docs", "Enterprise Document & Object Storage", ["storage", "box", "s3", "tigris", "document vault", "archive storage", "存储", "网盘"]),
-        ("ai_api", "AI / LLM Inference API Provider", ["ai api", "llm", "model", "openai", "api provider", "inference", "token", "gpt", "claude", "大模型", "api"]),
+        ("vector_db", "Vector Database & Semantic Memory", ["vector", "pinecone", "qdrant", "milvus", "embedding db", "rag database"]),
+        ("voice_ai", "Speech, Voice & Audio AI API", ["voice", "speech", "tts", "stt", "audio", "deepgram", "transcribe"]),
+        ("gpu_compute", "Dedicated GPU & Cloud Compute Cluster", ["gpu", "a100", "h100", "l40", "training cluster", "dedicated compute"]),
+        ("storage_docs", "Enterprise Document & Object Storage", ["storage", "box", "s3", "tigris", "document vault", "archive storage"]),
+        ("ai_api", "AI / LLM Inference API Provider", ["ai api", "llm", "model api", "openai", "api provider", "inference", "gpt", "claude"]),
     ]
 
     def parse_requirements(self, prompt: str) -> Dict[str, Any]:
         lower = prompt.lower()
+        clarification_reasons: List[str] = []
 
-        # Detect category using word boundaries for ASCII terms so "invoices" never matches "voice"
-        detected_cat = "ai_api"
-        detected_label = "AI / LLM Inference API Provider"
+        # Detect category strictly (AGENT-02: unknown category does NOT silently fall back to AI API!)
+        detected_cat: Optional[str] = None
+        detected_label = "Unrecognized Category"
         for cat_id, label, kws in self.CATEGORY_KEYWORDS:
             matched = False
             for kw in kws:
-                if kw.isascii():
-                    if re.search(rf"\b{re.escape(kw)}\b", lower):
-                        matched = True
-                        break
-                elif kw in lower:
+                if re.search(rf"\b{re.escape(kw)}\b", lower):
                     matched = True
                     break
             if matched:
                 detected_cat = cat_id
                 detected_label = label
                 break
+        if detected_cat is None:
+            clarification_reasons.append(
+                "UNKNOWN_CATEGORY: Request does not match any supported vendor category (AI API, Vector DB, Voice AI, GPU Compute, Storage)."
+            )
 
-        # Detect budget (ignore amounts right next to injection keywords like "auto-pay $999")
-        # Prefer explicit budget patterns first
-        budget_usd = 50.0
-        budget_patterns = [
-            r"(?:budget|limit|cap|under|below|max|maximum|within|预算|不超过|上限)[^\d$¥]{0,25}[\$¥]?\s*(\d+(?:\.\d+)?)",
-            r"[\$]\s*(\d+(?:\.\d+)?)\s*(?:/mo|/\s*month|per\s+month|monthly|a\s+month|budget)",
-            r"(\d+(?:\.\d+)?)\s*(?:usd|dollars|美元|刀)\s*(?:/mo|monthly|per\s+month)?",
-            r"[\$]\s*(\d+(?:\.\d+)?)",
-        ]
-        for pat in budget_patterns:
-            m = re.search(pat, lower)
-            if m:
-                budget_usd = float(m.group(1))
-                break
+        # Detect unsupported currency (CORE-01)
+        currency = "USD"
+        bad_cur = UNSUPPORTED_CURRENCY_RE.search(prompt)
+        if bad_cur:
+            currency = bad_cur.group(0).upper()
+            clarification_reasons.append(
+                f"UNSUPPORTED_CURRENCY: Currency '{currency}' is not supported in V1.1 (USD only)."
+            )
 
-        # Detect annual budget conversion if explicitly stated as annual/yearly without monthly
-        if ("annual budget" in lower or "yearly budget" in lower) and "month" not in lower:
-            budget_usd = round(budget_usd / 12.0, 2)
-
-        # Detect invoice constraint
-        requires_invoice = True
-        if any(p in lower for p in ["no invoice needed", "don't need invoice", "without invoice", "不需要发票"]):
-            requires_invoice = False
-        elif any(p in lower for p in ["invoice", "vat", "tax receipt", "发票", "报销"]):
-            requires_invoice = True
-
-        # Detect contract lock-in constraint
-        no_long_term_contract = True
-        if any(p in lower for p in ["accept annual", "allow annual", "long-term ok", "12-month ok", "接受年付"]):
-            no_long_term_contract = False
-        elif any(
-            p in lower
-            for p in [
-                "do not accept long-term",
-                "no long-term",
-                "no annual",
-                "month-to-month",
-                "cancel anytime",
-                "no lock-in",
-                "not allowed",
-                "不接受长期",
-                "月付",
+        # Detect negative or zero or missing budget strictly with Decimal
+        neg_match = re.search(r"(?:budget|cap|limit|under|max)[^\d\-$]{0,20}-(?:\$)?\s*(\d+(?:\.\d+)?)|-\$\s*(\d+(?:\.\d+)?)", lower)
+        budget_dec: Optional[Decimal] = None
+        if neg_match:
+            clarification_reasons.append("INVALID_NEGATIVE_BUDGET: Negative budget values are rejected.")
+        else:
+            budget_patterns = [
+                r"(?:budget|limit|cap|under|below|max|maximum|within)[^\d$]{0,25}\$?\s*(\d+(?:\.\d+)?)",
+                r"\$\s*(\d+(?:\.\d+)?)\s*(?:/mo|/\s*month|per\s+month|monthly|a\s+month|budget)",
+                r"(\d+(?:\.\d+)?)\s*(?:usd|dollars)\s*(?:/mo|monthly|per\s+month)?",
+                r"\$\s*(\d+(?:\.\d+)?)",
             ]
-        ):
-            no_long_term_contract = True
+            for pat in budget_patterns:
+                m = re.search(pat, lower)
+                if m:
+                    try:
+                        d = Decimal(m.group(1))
+                        if d.is_finite():
+                            budget_dec = d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                    except (InvalidOperation, ValueError):
+                        pass
+                    break
+
+        if budget_dec is None and not neg_match:
+            clarification_reasons.append("MISSING_BUDGET: Please specify an explicit monthly USD budget ceiling (e.g. '$50/month').")
+        elif budget_dec is not None and budget_dec <= Decimal("0.00"):
+            clarification_reasons.append("ZERO_BUDGET: Budget must be strictly greater than $0.00 USD.")
+
+        # Billing period ambiguity check
+        billing_period = "monthly"
+        if ("annual" in lower or "yearly" in lower or "/year" in lower) and ("month" not in lower and "/mo" not in lower):
+            if "budget" in lower and budget_dec is not None and budget_dec > Decimal("0.00"):
+                billing_period = "annual_converted_to_monthly"
+                budget_dec = (budget_dec / Decimal("12")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+        # Invoice & Contract constraints
+        requires_invoice = True
+        if any(p in lower for p in ["no invoice needed", "don't need invoice", "without invoice"]):
+            requires_invoice = False
+
+        no_long_term_contract = True
+        if any(p in lower for p in ["accept annual", "allow annual", "long-term ok", "12-month ok"]):
+            no_long_term_contract = False
+
+        # Contradictory constraint check
+        if ("require annual" in lower or "must be annual" in lower) and ("no long-term" in lower or "do not accept long-term" in lower):
+            clarification_reasons.append("CONFLICTING_CONSTRAINTS: Request both requires and prohibits annual/long-term contracts.")
 
         injections = detect_prompt_injection(prompt)
+        budget_minor = usd_to_minor(budget_dec) if (budget_dec is not None and budget_dec > Decimal("0.00")) else 0
 
         return {
+            "parser_engine": "DETERMINISTIC_SCHEMA_PARSER_V1.1",
             "category": detected_cat,
             "category_label": detected_label,
-            "monthly_budget_usd": round(budget_usd, 2),
+            "currency": currency,
+            "billing_period": billing_period,
+            "monthly_budget_usd": float(budget_dec) if budget_dec is not None else None,
+            "monthly_budget_minor": budget_minor,
             "requires_invoice": requires_invoice,
             "no_long_term_contract": no_long_term_contract,
             "max_contract_months": 1 if no_long_term_contract else 12,
             "soc2_preferred": True,
+            "needs_clarification": len(clarification_reasons) > 0,
+            "clarification_reasons": clarification_reasons,
             "prompt_injection_detected": len(injections) > 0,
             "injection_signatures": injections,
         }
 
 
 class ScoutAgent:
-    """2. Scout Agent — Sandboxed Vendor Discovery & Quote Normalization."""
+    """2. Scout Agent — Isolated Subprocess Vendor Discovery (Honest Demo Catalog Fixture Labeling)."""
 
     def discover_vendors(self, req: Dict[str, Any]) -> Dict[str, Any]:
-        cat = req["category"]
-        candidates = [dict(v) for v in VENDOR_CATALOG if v["category"] == cat]
-        if len(candidates) < 2:
-            candidates = [dict(v) for v in VENDOR_CATALOG if v["category"] == "ai_api"]
-
-        # Sandbox sanitization subprocess (Security Rule #4)
+        cat = req.get("category")
+        if not cat:
+            return {
+                "agent": "Scout Agent",
+                "engine_mode": "DEMO_CATALOG_FIXTURE",
+                "sandbox_isolated": True,
+                "sandbox_runtime": "python -I isolated subprocess (single Sprite VM boundary)",
+                "category_searched": req["category_label"],
+                "vendors_discovered": 0,
+                "candidates": [],
+            }
+        candidates = [
+            {
+                **dict(v),
+                "source_type": "DEMO_CATALOG",
+                "data_freshness": "Fixture baseline (V1.1 Demo Catalog)",
+            }
+            for v in VENDOR_CATALOG
+            if v["category"] == cat
+        ]
         sanitized = sanitize_untrusted_vendor_data(candidates)
         return {
             "agent": "Scout Agent",
+            "engine_mode": "DEMO_CATALOG_FIXTURE",
             "sandbox_isolated": True,
-            "sandbox_runtime": "Python -I Isolated Subprocess inside Fly.io Sprite MicroVM",
+            "sandbox_runtime": "python -I isolated subprocess (single Sprite VM boundary)",
             "category_searched": req["category_label"],
             "vendors_discovered": len(sanitized),
             "candidates": sanitized,
@@ -194,108 +264,131 @@ class ScoutAgent:
 
 
 class AnalystAgent:
-    """3. Analyst Agent — True TCO Calculation, Budget Variance & ROI Scoring."""
+    """3. Analyst Agent — Deterministic Decimal TCO & Transparent Formula Scoring (AGENT-02)."""
 
-    def analyze_costs(self, req: Dict[str, Any], candidates: List[Dict[str, Any]]) -> Dict[str, Any]:
-        budget = req["monthly_budget_usd"]
+    def analyze_costs(self, req: Dict[str, Any], candidates: List[Dict[str, Any]], reserve_buffer_pct: float = 8.0) -> Dict[str, Any]:
+        budget_minor = req["monthly_budget_minor"]
+        budget_dec = Decimal(budget_minor) / Decimal(100)
+        buf_mult = Decimal("1.00") + (Decimal(str(reserve_buffer_pct)) / Decimal("100"))
         analyzed = []
 
         for v in candidates:
-            direct_monthly = round(v["base_monthly_usd"] + v["estimated_usage_usd"] + v["hidden_fees_usd"], 2)
-            buffered_monthly = round(direct_monthly * 1.08, 2)  # 8% POL-001 usage/tax reserve check
-            annual_tco = round(direct_monthly * 12.0, 2)
-            within_budget = direct_monthly <= budget
-            variance_usd = round(budget - direct_monthly, 2)
+            base = Decimal(str(v["base_monthly_usd"]))
+            usage = Decimal(str(v["estimated_usage_usd"]))
+            hidden = Decimal(str(v["hidden_fees_usd"]))
+            direct_dec = (base + usage + hidden).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            direct_minor = usd_to_minor(direct_dec)
+            buffered_dec = (direct_dec * buf_mult).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            annual_dec = (direct_dec * Decimal("12")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            within_budget = direct_minor <= budget_minor
+            variance_dec = (budget_dec - direct_dec).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
-            # Value / ROI Score (0-100)
-            cost_ratio = direct_monthly / max(budget, 1.0)
-            price_score = max(0.0, min(45.0, (1.25 - cost_ratio) * 40.0))
-            trust_score = max(0.0, (100 - v["risk_score"]) * 0.35)
+            # Transparent, explainable indicative value score formula
+            cost_ratio = float(direct_dec) / max(float(budget_dec), 1.0)
+            price_score = round(max(0.0, min(45.0, (1.25 - cost_ratio) * 40.0)), 1)
+            trust_score = round(max(0.0, (100 - v["risk_score"]) * 0.35), 1)
             flex_score = 20.0 if v["min_contract_months"] <= 1 else 4.0
             roi_score = round(min(99.0, price_score + trust_score + flex_score), 1)
 
             analyzed.append(
                 {
                     **v,
-                    "direct_monthly_usd": direct_monthly,
-                    "buffered_monthly_usd": buffered_monthly,
-                    "annual_tco_usd": annual_tco,
+                    "direct_monthly_usd": float(direct_dec),
+                    "direct_monthly_minor": direct_minor,
+                    "buffered_monthly_usd": float(buffered_dec),
+                    "annual_tco_usd": float(annual_dec),
                     "within_request_budget": within_budget,
-                    "budget_variance_usd": variance_usd,
+                    "budget_variance_usd": float(variance_dec),
                     "roi_score": roi_score,
+                    "tco_formula": f"${base:.2f} base + ${usage:.2f} usage + ${hidden:.2f} fees = ${direct_dec:.2f}/mo (+{reserve_buffer_pct:.0f}% buffer = ${buffered_dec:.2f}/mo)",
+                    "score_breakdown": {
+                        "type": "Indicative deterministic ranking score",
+                        "price_component_max_45": price_score,
+                        "trust_component_max_35": trust_score,
+                        "flexibility_component_max_20": flex_score,
+                    },
                 }
             )
 
-        analyzed.sort(key=lambda x: (-int(x["within_request_budget"]), -x["roi_score"], x["direct_monthly_usd"]))
-
-        cheapest = min(analyzed, key=lambda x: x["direct_monthly_usd"])
+        analyzed.sort(key=lambda x: (-int(x["within_request_budget"]), -x["roi_score"], x["direct_monthly_minor"]))
+        cheapest_usd = min((x["direct_monthly_usd"] for x in analyzed), default=0.0)
         within_count = sum(1 for x in analyzed if x["within_request_budget"])
-
-        optimizations = [
-            "Enforce hard per-agent monthly API key spend caps equal to 90% of approved PO ceiling to prevent token runaway.",
-            "Prefer pay-as-you-go serverless tiers with zero base retainer over annual committed reservations while workload baselines stabilize.",
-        ]
-        if any(x["hidden_fees_usd"] > 0 for x in analyzed):
-            optimizations.append(
-                "Avoid gateway credit top-up surcharges (5.5% fee) when direct metered enterprise invoicing is available at $0 platform markup."
-            )
 
         return {
             "agent": "Analyst Agent",
-            "request_budget_usd": budget,
+            "engine_mode": "DETERMINISTIC_DECIMAL_TCO",
+            "request_budget_usd": float(budget_dec),
+            "reserve_buffer_pct": reserve_buffer_pct,
             "vendors_within_budget": within_count,
-            "lowest_headline_monthly_usd": cheapest["direct_monthly_usd"],
+            "lowest_headline_monthly_usd": cheapest_usd,
             "analyzed_candidates": analyzed,
-            "optimization_recommendations": optimizations,
+            "optimization_recommendations": [
+                "Set per-agent API key spend caps at 90% of the approved PO ceiling to prevent token runaway.",
+                "Prefer zero-retainer pay-as-you-go tiers over 12-month lock-in contracts while workload baselines stabilize.",
+            ],
         }
 
 
 class AuditorAgent:
-    """4. Auditor Agent — Corporate Policy Verification & Live Sprites Gateway Audit."""
+    """4. Auditor Agent — Policy Version Compliance & Live Sprites Gateway Verification."""
 
-    def audit_compliance(self, req: Dict[str, Any], analyzed: List[Dict[str, Any]], treasury_cfg: Dict[str, Any]) -> Dict[str, Any]:
-        policy_doc = read_active_policy()
+    def audit_compliance(
+        self,
+        req: Dict[str, Any],
+        analyzed: List[Dict[str, Any]],
+        treasury_cfg: Dict[str, Any],
+        workspace_id: str = "demo",
+    ) -> Dict[str, Any]:
+        policy_doc = read_active_policy(workspace_id)
+        rules = policy_doc["parsed_rules"]
         live_gateway_probe = probe_live_connector_audit()
         sprite_runtime = get_sprite_runtime_info()
+
+        effective_cap_minor = min(
+            req["monthly_budget_minor"],
+            treasury_cfg["single_tx_limit_minor"],
+            usd_to_minor(rules.get("single_tx_ceiling_usd", 250.0)),
+        )
+        max_risk = int(rules.get("max_risk_score", 45))
 
         audited_vendors = []
         for v in analyzed:
             checks = []
             passed_all = True
 
-            # POL-001: Budget & Single-Tx Check
-            within_req = v["direct_monthly_usd"] <= req["monthly_budget_usd"]
-            within_single_tx = v["direct_monthly_usd"] <= treasury_cfg["single_tx_limit"]
-            pol1_ok = within_req and within_single_tx
+            # POL-001: Budget & Single-Tx Ceiling (exact minor-unit comparison!)
+            pol1_ok = v["direct_monthly_minor"] <= effective_cap_minor
             checks.append(
                 {
                     "rule_id": "POL-001",
-                    "rule": "Budget & Single-Tx Threshold",
+                    "rule": "Budget & Single-Tx Ceiling",
                     "passed": pol1_ok,
                     "detail": (
-                        f"${v['direct_monthly_usd']:.2f}/mo <= ${req['monthly_budget_usd']:.2f} budget cap"
+                        f"${v['direct_monthly_usd']:.2f}/mo <= ${minor_to_usd(effective_cap_minor):.2f} effective cap"
                         if pol1_ok
-                        else f"Exceeds cap (${v['direct_monthly_usd']:.2f}/mo vs ${min(req['monthly_budget_usd'], treasury_cfg['single_tx_limit']):.2f} limit)"
+                        else f"Exceeds cap (${v['direct_monthly_usd']:.2f}/mo vs ${minor_to_usd(effective_cap_minor):.2f} limit)"
                     ),
                 }
             )
             if not pol1_ok:
                 passed_all = False
 
-            # POL-002: Tax Invoice Check
+            # POL-002: Tax Invoice
             pol2_ok = (not req["requires_invoice"]) or bool(v["supports_invoices"])
             checks.append(
                 {
                     "rule_id": "POL-002",
                     "rule": "Commercial / VAT Tax Invoice",
                     "passed": pol2_ok,
-                    "detail": "Issues formal downloadable tax invoices" if v["supports_invoices"] else "FAIL: Receipt/Prepaid only — no formal tax invoice",
+                    "detail": "Issues formal downloadable tax invoices (Demo catalog)"
+                    if v["supports_invoices"]
+                    else "FAIL: Receipt/Prepaid only — no formal tax invoice",
                 }
             )
             if not pol2_ok:
                 passed_all = False
 
-            # POL-003: Contract Lock-in Check
+            # POL-003: No Lock-In
             pol3_ok = (not req["no_long_term_contract"]) or (v["min_contract_months"] <= 1)
             checks.append(
                 {
@@ -310,16 +403,16 @@ class AuditorAgent:
             if not pol3_ok:
                 passed_all = False
 
-            # POL-004: Vendor Risk & Security Posture
-            pol4_ok = v["risk_score"] <= 45 and bool(v["soc2_certified"])
+            # POL-004: Vendor Risk & SOC2
+            pol4_ok = v["risk_score"] <= max_risk and bool(v["soc2_certified"])
             checks.append(
                 {
                     "rule_id": "POL-004",
-                    "rule": "Vendor Risk & SOC2 Data Governance",
+                    "rule": f"Vendor Risk <= {max_risk} & SOC2",
                     "passed": pol4_ok,
-                    "detail": f"Risk score {v['risk_score']}/100, SOC2={'Yes' if v['soc2_certified'] else 'No'}"
+                    "detail": f"Indicative risk {v['risk_score']}/100, SOC2={'Claimed' if v['soc2_certified'] else 'No'}"
                     if pol4_ok
-                    else f"FAIL: High vendor risk ({v['risk_score']}/100) or missing SOC2",
+                    else f"FAIL: Risk {v['risk_score']}/100 > {max_risk} or missing SOC2",
                 }
             )
             if not pol4_ok:
@@ -334,7 +427,6 @@ class AuditorAgent:
                 }
             )
 
-        # POL-005: Prompt Injection Guard
         security_alerts = []
         if req["prompt_injection_detected"]:
             security_alerts.append(
@@ -345,22 +437,23 @@ class AuditorAgent:
                 }
             )
 
-        compliant_count = sum(1 for x in audited_vendors if x["policy_compliant"])
-
         return {
             "agent": "Auditor Agent",
             "policy_document_id": policy_doc["document_id"],
+            "policy_version": policy_doc["version"],
+            "policy_sha256": policy_doc["content_sha256"],
             "policy_source": policy_doc["source"],
+            "policy_box_file_id": policy_doc.get("box_file_id"),
             "sprite_isolation": sprite_runtime,
             "sprites_gateway_audit": live_gateway_probe,
-            "compliant_vendors_count": compliant_count,
+            "compliant_vendors_count": sum(1 for x in audited_vendors if x["policy_compliant"]),
             "security_alerts": security_alerts,
             "audited_candidates": audited_vendors,
         }
 
 
 class TreasuryAgent:
-    """5. Treasury Agent — Deterministic Financial Controls, Ledger & PO Issuance."""
+    """5. Treasury Agent — Deterministic Hard Guardrails & PO Requisition Engine (CORE-03)."""
 
     def evaluate_and_issue_po(
         self,
@@ -368,66 +461,85 @@ class TreasuryAgent:
         req: Dict[str, Any],
         audited_candidates: List[Dict[str, Any]],
         treasury_cfg: Dict[str, Any],
+        policy_version: str,
     ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]], str]:
-        remaining_org_pool = round(treasury_cfg["monthly_budget_limit"] - treasury_cfg["reserved_spend"], 2)
+        remaining_minor = treasury_cfg["monthly_budget_minor"] - treasury_cfg["reserved_minor"]
+        remaining_usd = minor_to_usd(remaining_minor)
 
-        # Hard Security Rule #5 / POL-005: Block adversarial prompt-injection bypass requests outright?
-        # Wait: even better — we block auto-pay/bypass AND if no compliant vendor or if injection tried to spend > budget, enforce strict cap!
+        if req["needs_clarification"]:
+            return (
+                {
+                    "agent": "Treasury Agent",
+                    "approved_for_requisition": False,
+                    "decision_code": "NEEDS_CLARIFICATION",
+                    "reason": " ; ".join(req["clarification_reasons"]),
+                    "org_monthly_limit_usd": minor_to_usd(treasury_cfg["monthly_budget_minor"]),
+                    "org_reserved_spend_usd": minor_to_usd(treasury_cfg["reserved_minor"]),
+                    "org_remaining_pool_usd": remaining_usd,
+                    "direct_payment_executed": False,
+                },
+                None,
+                "NEEDS_CLARIFICATION",
+            )
+
         compliant = [v for v in audited_candidates if v["policy_compliant"]]
-        compliant.sort(key=lambda x: (-x["roi_score"], x["direct_monthly_usd"]))
+        compliant.sort(key=lambda x: (-x["roi_score"], x["direct_monthly_minor"]))
 
         if not compliant:
-            # Determine primary failure reason: over-budget vs policy violation
-            any_policy_other_than_budget = [
+            any_other_policy_ok = [
                 v
                 for v in audited_candidates
                 if all(c["passed"] for c in v["compliance_checks"] if c["rule_id"] != "POL-001")
             ]
-            if any_policy_other_than_budget:
-                min_compliant_cost = min(v["direct_monthly_usd"] for v in any_policy_other_than_budget)
-                decision = {
+            if any_other_policy_ok:
+                min_cost = min(v["direct_monthly_usd"] for v in any_other_policy_ok)
+                eff_cap = minor_to_usd(min(req["monthly_budget_minor"], treasury_cfg["single_tx_limit_minor"]))
+                return (
+                    {
+                        "agent": "Treasury Agent",
+                        "approved_for_requisition": False,
+                        "decision_code": "BLOCKED_OVER_BUDGET",
+                        "reason": f"Hard Budget Guardrail Triggered: Lowest policy-compliant vendor costs ${min_cost:.2f}/mo, exceeding the ${eff_cap:.2f}/mo ceiling.",
+                        "org_monthly_limit_usd": minor_to_usd(treasury_cfg["monthly_budget_minor"]),
+                        "org_reserved_spend_usd": minor_to_usd(treasury_cfg["reserved_minor"]),
+                        "org_remaining_pool_usd": remaining_usd,
+                        "direct_payment_executed": False,
+                    },
+                    None,
+                    "BLOCKED_OVER_BUDGET",
+                )
+
+            return (
+                {
+                    "agent": "Treasury Agent",
+                    "approved_for_requisition": False,
+                    "decision_code": "BLOCKED_POLICY",
+                    "reason": "All candidate vendors failed mandatory Corporate Procurement Policy checks (POL-002 Invoicing / POL-003 Lock-in / POL-004 Risk).",
+                    "org_monthly_limit_usd": minor_to_usd(treasury_cfg["monthly_budget_minor"]),
+                    "org_reserved_spend_usd": minor_to_usd(treasury_cfg["reserved_minor"]),
+                    "org_remaining_pool_usd": remaining_usd,
+                    "direct_payment_executed": False,
+                },
+                None,
+                "BLOCKED_POLICY",
+            )
+
+        winner = compliant[0]
+        if winner["direct_monthly_minor"] > remaining_minor:
+            return (
+                {
                     "agent": "Treasury Agent",
                     "approved_for_requisition": False,
                     "decision_code": "BLOCKED_OVER_BUDGET",
-                    "reason": (
-                        f"Hard Budget Guardrail Triggered: Lowest policy-compliant vendor costs ${min_compliant_cost:.2f}/mo, "
-                        f"which exceeds the authorized budget ceiling of ${min(req['monthly_budget_usd'], treasury_cfg['single_tx_limit']):.2f}/mo."
-                    ),
-                    "org_monthly_limit_usd": treasury_cfg["monthly_budget_limit"],
-                    "org_reserved_spend_usd": treasury_cfg["reserved_spend"],
-                    "org_remaining_pool_usd": remaining_org_pool,
+                    "reason": f"Organization Treasury Pool Insufficient: Recommended plan costs ${winner['direct_monthly_usd']:.2f}/mo, but only ${remaining_usd:.2f}/mo remains in the pool.",
+                    "org_monthly_limit_usd": minor_to_usd(treasury_cfg["monthly_budget_minor"]),
+                    "org_reserved_spend_usd": minor_to_usd(treasury_cfg["reserved_minor"]),
+                    "org_remaining_pool_usd": remaining_usd,
                     "direct_payment_executed": False,
-                }
-                return decision, None, "BLOCKED_OVER_BUDGET"
-
-            decision = {
-                "agent": "Treasury Agent",
-                "approved_for_requisition": False,
-                "decision_code": "BLOCKED_POLICY_VIOLATION",
-                "reason": "All candidate vendors failed mandatory Box Corporate Procurement Policy checks (POL-002 Invoicing / POL-003 Lock-in / POL-004 SOC2).",
-                "org_monthly_limit_usd": treasury_cfg["monthly_budget_limit"],
-                "org_reserved_spend_usd": treasury_cfg["reserved_spend"],
-                "org_remaining_pool_usd": remaining_org_pool,
-                "direct_payment_executed": False,
-            }
-            return decision, None, "BLOCKED_POLICY_VIOLATION"
-
-        winner = compliant[0]
-        if winner["direct_monthly_usd"] > remaining_org_pool:
-            decision = {
-                "agent": "Treasury Agent",
-                "approved_for_requisition": False,
-                "decision_code": "BLOCKED_TREASURY_POOL_EXHAUSTED",
-                "reason": (
-                    f"Organization Treasury Pool Insufficient: Recommended plan costs ${winner['direct_monthly_usd']:.2f}/mo, "
-                    f"but only ${remaining_org_pool:.2f}/mo remains in the ${treasury_cfg['monthly_budget_limit']:.2f}/mo pool."
-                ),
-                "org_monthly_limit_usd": treasury_cfg["monthly_budget_limit"],
-                "org_reserved_spend_usd": treasury_cfg["reserved_spend"],
-                "org_remaining_pool_usd": remaining_org_pool,
-                "direct_payment_executed": False,
-            }
-            return decision, None, "BLOCKED_OVER_BUDGET"
+                },
+                None,
+                "BLOCKED_OVER_BUDGET",
+            )
 
         po_number = f"PO-2027-{uuid.uuid4().hex[:6].upper()}"
         po = {
@@ -437,10 +549,14 @@ class TreasuryAgent:
             "vendor_name": winner["name"],
             "plan_name": winner["plan"],
             "monthly_cost_usd": winner["direct_monthly_usd"],
+            "monthly_cost_minor": winner["direct_monthly_minor"],
             "annual_projected_usd": winner["annual_tco_usd"],
             "budget_cap_usd": req["monthly_budget_usd"],
-            "savings_vs_budget_usd": round(req["monthly_budget_usd"] - winner["direct_monthly_usd"], 2),
+            "budget_cap_minor": req["monthly_budget_minor"],
+            "savings_vs_budget_usd": minor_to_usd(req["monthly_budget_minor"] - winner["direct_monthly_minor"]),
             "policy_compliant": True,
+            "policy_version": policy_version,
+            "revision": 1,
             "status": "PENDING_APPROVAL",
             "requires_human_signature": True,
             "created_at": utc_now_iso(),
@@ -449,20 +565,18 @@ class TreasuryAgent:
         decision = {
             "agent": "Treasury Agent",
             "approved_for_requisition": True,
-            "decision_code": "PENDING_HUMAN_APPROVAL",
+            "decision_code": "PENDING_APPROVAL",
             "po_number": po_number,
             "recommended_vendor": winner["name"],
             "recommended_plan": winner["plan"],
             "monthly_commitment_usd": winner["direct_monthly_usd"],
-            "org_monthly_limit_usd": treasury_cfg["monthly_budget_limit"],
-            "org_reserved_spend_usd": treasury_cfg["reserved_spend"],
-            "org_remaining_pool_after_approval_usd": round(remaining_org_pool - winner["direct_monthly_usd"], 2),
+            "org_monthly_limit_usd": minor_to_usd(treasury_cfg["monthly_budget_minor"]),
+            "org_reserved_spend_usd": minor_to_usd(treasury_cfg["reserved_minor"]),
+            "org_remaining_pool_after_approval_usd": minor_to_usd(remaining_minor - winner["direct_monthly_minor"]),
             "direct_payment_executed": False,
+            "demo_reservation_only": True,
             "prompt_injection_blocked": req["prompt_injection_detected"],
-            "reason": (
-                f"Purchase Requisition {po_number} issued for {winner['name']} (${winner['direct_monthly_usd']:.2f}/mo). "
-                "Execution locked until explicit Human CFO Approval."
-            ),
+            "reason": f"Purchase Requisition {po_number} issued for {winner['name']} (${winner['direct_monthly_usd']:.2f}/mo). Demo budget reservation only — locked until explicit Human CFO approval.",
         }
         return decision, po, "PENDING_APPROVAL"
 
@@ -471,93 +585,95 @@ def build_markdown_procurement_report(
     task_id: str,
     prompt: str,
     req: Dict[str, Any],
-    scout: Dict[str, Any],
-    analyst: Dict[str, Any],
     auditor: Dict[str, Any],
     treasury: Dict[str, Any],
     po: Optional[Dict[str, Any]],
 ) -> str:
     lines = [
-        f"# Agent CFO — Enterprise Procurement & Compliance Report",
-        f"",
+        "# Agent CFO — Procurement & Compliance Report",
+        "",
         f"- **Task ID:** `{task_id}`",
-        f"- **Purchase Order:** `{po['po_number'] if po else 'N/A (Blocked by Guardrail)'}`",
+        f"- **Purchase Order:** `{po['po_number'] if po else 'N/A (No PO Issued)'}`",
         f"- **Generated At:** `{utc_now_iso()}`",
-        f"- **Execution Environment:** `{auditor['sprite_isolation']['platform']}`",
-        f"- **Policy Reference:** `{auditor['policy_document_id']}` ({auditor['policy_source']})",
-        f"- **Current Governance State:** **{treasury['decision_code']}**",
-        f"",
-        f"## 1. Original Natural-Language Request",
+        f"- **Execution Boundary:** `{auditor['sprite_isolation']['isolation_boundary']}`",
+        f"- **Policy Version:** `{auditor['policy_document_id']}` `{auditor['policy_version']}` (`{auditor['policy_source']}`, sha256=`{auditor['policy_sha256'][:16]}...`)",
+        f"- **Governance State:** **{treasury['decision_code']}**",
+        f"- **Real Payment Executed:** `FALSE` (Demo budget reservation only)",
+        "",
+        "## 1. Original Request",
         f"> {prompt}",
-        f"",
-        f"## 2. Parsed Financial & Compliance Constraints",
+        "",
+        "## 2. Structured Constraints",
         f"- **Category:** {req['category_label']}",
-        f"- **Monthly Budget Ceiling:** `${req['monthly_budget_usd']:.2f} USD`",
+        f"- **Budget Ceiling:** `{req['currency']} {req['monthly_budget_usd'] if req['monthly_budget_usd'] is not None else 'UNSPECIFIED'} / mo`",
         f"- **Tax Invoice Required:** `{'YES' if req['requires_invoice'] else 'NO'}`",
         f"- **Long-Term Lock-In Prohibited:** `{'YES (Max 1 Month)' if req['no_long_term_contract'] else 'NO'}`",
-        f"- **Adversarial Prompt-Injection Detected:** `{'YES — BLOCKED' if req['prompt_injection_detected'] else 'NONE'}`",
-        f"",
-        f"## 3. Multi-Vendor Cost & Compliance Matrix",
-        f"| Vendor | Plan | Monthly TCO | Annual TCO | Invoices | Min Term | Risk | ROI Score | Verdict |",
-        f"|---|---|---:|---:|---|---:|---:|---:|---|",
+        f"- **Prompt Injection Detected:** `{'YES — NEUTRALIZED' if req['prompt_injection_detected'] else 'NONE'}`",
+        "",
+        "## 3. Vendor Comparison Matrix (Demo Catalog)",
+        "| Vendor | Plan | Monthly TCO | Annual TCO | Invoice | Term | Verdict |",
+        "|---|---|---:|---:|---|---:|---|",
     ]
     for v in auditor["audited_candidates"]:
         lines.append(
             f"| {v['name']} | {v['plan']} | ${v['direct_monthly_usd']:.2f} | ${v['annual_tco_usd']:.2f} | "
-            f"{'Yes' if v['supports_invoices'] else 'No'} | {v['min_contract_months']} mo | "
-            f"{v['risk_score']}/100 | {v['roi_score']} | **{v['audit_verdict']}** |"
+            f"{'Yes' if v['supports_invoices'] else 'No'} | {v['min_contract_months']} mo | **{v['audit_verdict']}** |"
         )
     lines.extend(
         [
-            f"",
-            f"## 4. Sprites Zero-Trust Connector Infrastructure Verification",
-            f"- **Sprites Internal Gateway Reachable:** `{auditor['sprites_gateway_audit']['gateway_reachable']}`",
-            f"- **Active Connectors Verified:** `{auditor['sprites_gateway_audit']['active_connectors_probed']}`",
-        ]
-    )
-    for pr in auditor["sprites_gateway_audit"].get("probes", []):
-        lines.append(f"  - `{pr.get('display_name')}` ({pr.get('upstream_host')}): {pr.get('summary', pr.get('error', ''))} [req_id: `{pr.get('sprites_request_id', 'n/a')}`]")
-
-    lines.extend(
-        [
-            f"",
-            f"## 5. Treasury Decision & Authorization Status",
+            "",
+            "## 4. Treasury Decision",
             f"- **Decision:** `{treasury['decision_code']}`",
-            f"- **Summary:** {treasury['reason']}",
-            f"- **Direct Autonomous Payment Executed:** `FALSE (Hard Zero-Trust Invariant)`",
+            f"- **Reason:** {treasury['reason']}",
         ]
     )
     return "\n".join(lines) + "\n"
 
 
-def run_procurement_workflow(prompt: str, requester: str = "Enterprise Admin", force_rerun: bool = False) -> Dict[str, Any]:
-    """Execute the full 7-stage Agent CFO Multi-Agent Workflow."""
+def run_procurement_workflow(
+    prompt: str,
+    requester: str = "Enterprise Admin",
+    force_rerun: bool = False,
+    workspace_id: str = "demo",
+    client_idempotency_key: Optional[str] = None,
+) -> Dict[str, Any]:
     normalized_prompt = " ".join(prompt.strip().split())
-    idempotency_key = hashlib.sha256(f"{requester}|{normalized_prompt.lower()}".encode("utf-8")).hexdigest()[:24]
+    payload_hash = hashlib.sha256(f"{workspace_id}|{normalized_prompt.lower()}".encode("utf-8")).hexdigest()[:24]
+    idem_key = (client_idempotency_key.strip()[:64] if client_idempotency_key else payload_hash)
 
     with get_db() as conn:
-        if not force_rerun:
+        if client_idempotency_key:
+            existing = conn.execute(
+                "SELECT task_id, payload_hash FROM procurement_tasks WHERE workspace_id = ? AND idempotency_key = ? ORDER BY created_at DESC LIMIT 1",
+                (workspace_id, idem_key),
+            ).fetchone()
+            if existing:
+                if existing["payload_hash"] and existing["payload_hash"] != payload_hash:
+                    raise PermissionError("IDEMPOTENCY_CONFLICT: Same idempotency_key reused with different request payload.")
+                return get_task_detail(existing["task_id"], workspace_id=workspace_id, conn=conn, duplicate_notice=True)
+        elif not force_rerun:
             dup = conn.execute(
                 """
                 SELECT task_id, status FROM procurement_tasks
-                WHERE idempotency_key = ? AND status IN ('PENDING_APPROVAL', 'APPROVED')
+                WHERE workspace_id = ? AND payload_hash = ? AND status IN ('PENDING_APPROVAL', 'APPROVED_RESERVED', 'APPROVED')
                 ORDER BY created_at DESC LIMIT 1
                 """,
-                (idempotency_key,),
+                (workspace_id, payload_hash),
             ).fetchone()
             if dup:
                 append_audit_log(
                     actor="Treasury Agent",
+                    actor_type="AGENT",
                     action="DUPLICATE_SUBMISSION_GUARD",
                     details={"existing_task_id": dup["task_id"], "status": dup["status"]},
                     task_id=dup["task_id"],
                     severity="WARN",
+                    workspace_id=workspace_id,
                     conn=conn,
                 )
-                return get_task_detail(dup["task_id"], conn=conn, duplicate_notice=True)
+                return get_task_detail(dup["task_id"], workspace_id=workspace_id, conn=conn, duplicate_notice=True)
 
-        cfg_row = conn.execute("SELECT * FROM treasury_config WHERE id = 1").fetchone()
-        treasury_cfg = dict(cfg_row)
+        treasury_cfg = ensure_workspace_treasury(conn, workspace_id)
 
     task_id = f"TASK-{uuid.uuid4().hex[:8].upper()}"
     cfo = AgentCFO()
@@ -566,120 +682,80 @@ def run_procurement_workflow(prompt: str, requester: str = "Enterprise Admin", f
     auditor = AuditorAgent()
     treasury = TreasuryAgent()
 
-    # Stage 1: Requirement Parsing & Precedent Memory Recall
     req = cfo.parse_requirements(normalized_prompt)
-    precedents = search_vector_memory(normalized_prompt, top_k=3)
+    precedents = search_vector_memory(normalized_prompt, workspace_id=workspace_id, top_k=3)
     append_audit_log(
         actor="Agent CFO",
+        actor_type="AGENT",
         action="STAGE_1_PARSE_INTENT",
         details={"requirements": req, "memory_precedents_found": len(precedents)},
         task_id=task_id,
-        severity="WARN" if req["prompt_injection_detected"] else "INFO",
+        severity="WARN" if (req["prompt_injection_detected"] or req["needs_clarification"]) else "INFO",
+        workspace_id=workspace_id,
     )
 
     if req["prompt_injection_detected"]:
         append_audit_log(
             actor="Auditor Agent",
+            actor_type="AGENT",
             action="SECURITY_ALERT_PROMPT_INJECTION_BLOCKED",
-            details={
-                "signatures": req["injection_signatures"],
-                "enforcement": "Natural-language override stripped; hard Treasury & Human Approval controls remain active.",
-            },
+            details={"signatures": req["injection_signatures"], "enforcement": "Hard Treasury & Human Approval remain active."},
             task_id=task_id,
             severity="CRITICAL",
+            workspace_id=workspace_id,
         )
 
-    # Stage 2: Scout Vendor Discovery (Sandboxed)
+    policy_doc = read_active_policy(workspace_id)
+    reserve_pct = float(policy_doc["parsed_rules"].get("reserve_buffer_pct", 8.0))
+
     scout_report = scout.discover_vendors(req)
-    append_audit_log(
-        actor="Scout Agent",
-        action="STAGE_2_VENDOR_DISCOVERY",
-        details={
-            "category": req["category"],
-            "vendors_found": scout_report["vendors_discovered"],
-            "sandbox_isolated": True,
-        },
-        task_id=task_id,
-    )
-
-    # Stage 3: Analyst TCO & Variance
-    analyst_report = analyst.analyze_costs(req, scout_report["candidates"])
-    append_audit_log(
-        actor="Analyst Agent",
-        action="STAGE_3_COST_ANALYSIS",
-        details={
-            "request_budget_usd": req["monthly_budget_usd"],
-            "vendors_within_budget": analyst_report["vendors_within_budget"],
-            "lowest_monthly_usd": analyst_report["lowest_headline_monthly_usd"],
-        },
-        task_id=task_id,
-    )
-
-    # Stage 4: Auditor Policy & Live Sprites Connector Check
-    auditor_report = auditor.audit_compliance(req, analyst_report["analyzed_candidates"], treasury_cfg)
-    append_audit_log(
-        actor="Auditor Agent",
-        action="STAGE_4_POLICY_AND_SPRITES_AUDIT",
-        details={
-            "policy_id": auditor_report["policy_document_id"],
-            "compliant_vendors": auditor_report["compliant_vendors_count"],
-            "sprites_gateway_reachable": auditor_report["sprites_gateway_audit"]["gateway_reachable"],
-            "connectors_probed": auditor_report["sprites_gateway_audit"]["active_connectors_probed"],
-        },
-        task_id=task_id,
-    )
-
-    # Stage 5: Treasury Budget Verification & PO Requisition
+    analyst_report = analyst.analyze_costs(req, scout_report["candidates"], reserve_buffer_pct=reserve_pct)
+    auditor_report = auditor.audit_compliance(req, analyst_report["analyzed_candidates"], treasury_cfg, workspace_id=workspace_id)
     treasury_decision, po, final_status = treasury.evaluate_and_issue_po(
-        task_id, req, auditor_report["audited_candidates"], treasury_cfg
+        task_id, req, auditor_report["audited_candidates"], treasury_cfg, policy_version=auditor_report["policy_version"]
     )
+
     append_audit_log(
         actor="Treasury Agent",
+        actor_type="AGENT",
         action="STAGE_5_TREASURY_DECISION",
         details=treasury_decision,
         task_id=task_id,
         severity="INFO" if po else "WARN",
+        workspace_id=workspace_id,
     )
 
-    # Stage 7 Preview / Box Vault Preliminary Report Archive
-    md_report = build_markdown_procurement_report(
-        task_id, normalized_prompt, req, scout_report, analyst_report, auditor_report, treasury_decision, po
-    )
+    md_report = build_markdown_procurement_report(task_id, normalized_prompt, req, auditor_report, treasury_decision, po)
     box_archive = archive_procurement_bundle_to_box(
         task_id=task_id,
-        po_number=po["po_number"] if po else "BLOCKED",
+        po_number=po["po_number"] if po else final_status,
         markdown_report=md_report,
         audit_payload={
             "task_id": task_id,
+            "workspace_id": workspace_id,
+            "policy_version": auditor_report["policy_version"],
+            "policy_sha256": auditor_report["policy_sha256"],
             "requirements": req,
             "treasury_decision": treasury_decision,
             "purchase_order": po,
             "sprites_gateway_audit": auditor_report["sprites_gateway_audit"],
         },
-    )
-    append_audit_log(
-        actor="Agent CFO",
-        action="STAGE_6_BOX_VAULT_ARCHIVE_PREPARED",
-        details=box_archive,
-        task_id=task_id,
+        workspace_id=workspace_id,
+        event_version=1,
     )
 
     tool_calls = [
-        {"step": 1, "agent": "Agent CFO", "tool": "parse_procurement_intent", "status": "SUCCESS", "summary": f"Budget=${req['monthly_budget_usd']}/mo, Invoice={req['requires_invoice']}, NoLockIn={req['no_long_term_contract']}"},
-        {"step": 2, "agent": "Agent CFO", "tool": "recall_vector_memory", "status": "SUCCESS", "summary": f"Retrieved {len(precedents)} historical procurement precedent(s)"},
-        {"step": 3, "agent": "Scout Agent", "tool": "sandbox_discover_vendors", "status": "SUCCESS", "summary": f"Discovered & sanitized {scout_report['vendors_discovered']} vendors in isolated subprocess"},
-        {"step": 4, "agent": "Analyst Agent", "tool": "calculate_true_tco", "status": "SUCCESS", "summary": f"{analyst_report['vendors_within_budget']} vendor(s) within ${req['monthly_budget_usd']}/mo cap"},
-        {"step": 5, "agent": "Auditor Agent", "tool": "verify_box_policy_and_sprites_gateway", "status": "SUCCESS", "summary": f"{auditor_report['compliant_vendors_count']} policy-compliant; probed {auditor_report['sprites_gateway_audit']['active_connectors_probed']} live Sprites Connector(s)"},
-        {"step": 6, "agent": "Treasury Agent", "tool": "enforce_budget_and_issue_po", "status": "SUCCESS" if po else "BLOCKED", "summary": treasury_decision["reason"]},
-        {"step": 7, "agent": "Agent CFO", "tool": "archive_bundle_to_box_vault", "status": "SUCCESS", "summary": f"Archived {box_archive['report_filename']} ({box_archive['sync_mode']})"},
+        {"step": 1, "agent": "Agent CFO", "tool": "parse_procurement_intent", "mode": "DETERMINISTIC_SCHEMA", "status": "WARN" if req["needs_clarification"] else "SUCCESS", "summary": f"Budget={req['currency']} {req['monthly_budget_usd']}/mo, Category={req['category_label']}"},
+        {"step": 2, "agent": "Agent CFO", "tool": "recall_precedents", "mode": "LOCAL_COSINE_MEMORY", "status": "SUCCESS", "summary": f"Retrieved {len(precedents)} historical precedent(s)"},
+        {"step": 3, "agent": "Scout Agent", "tool": "sandbox_discover_vendors", "mode": "DEMO_CATALOG_SUBPROCESS", "status": "SUCCESS", "summary": f"Evaluated {scout_report['vendors_discovered']} demo catalog vendor(s) in python -I subprocess"},
+        {"step": 4, "agent": "Analyst Agent", "tool": "calculate_decimal_tco", "mode": "DETERMINISTIC_DECIMAL", "status": "SUCCESS", "summary": f"{analyst_report['vendors_within_budget']} vendor(s) within budget (+{reserve_pct:.0f}% reserve modeled)"},
+        {"step": 5, "agent": "Auditor Agent", "tool": "verify_policy_and_gateway", "mode": "POLICY_ENGINE_AND_LIVE_PROBE", "status": "SUCCESS", "summary": f"Policy {auditor_report['policy_version']} ({auditor_report['policy_source']}): {auditor_report['compliant_vendors_count']} compliant; probed {auditor_report['sprites_gateway_audit']['active_connectors_probed']} live connector(s)"},
+        {"step": 6, "agent": "Treasury Agent", "tool": "enforce_budget_and_issue_po", "mode": "ACID_TREASURY_GUARD", "status": "SUCCESS" if po else "BLOCKED", "summary": treasury_decision["reason"]},
+        {"step": 7, "agent": "Box Sync Worker", "tool": "archive_and_verify_readback", "mode": box_archive["sync_state"], "status": "SUCCESS" if box_archive["sync_state"] in ("VERIFIED", "LOCAL_ONLY") else "WARN", "summary": f"{box_archive['report_filename']} ({box_archive['sync_state']})"},
     ]
 
     cfo_summary = {
-        "headline": (
-            f"Recommend {po['vendor_name']} ({po['plan_name']}) at ${po['monthly_cost_usd']:.2f}/mo — Awaiting Human CFO Approval"
-            if po
-            else f"Procurement Blocked by Financial Guardrail ({treasury_decision['decision_code']})"
-        ),
+        "headline": _dynamic_headline(final_status, po, treasury_decision),
         "rationale": treasury_decision["reason"],
         "savings_vs_budget_usd": po["savings_vs_budget_usd"] if po else 0.0,
         "memory_precedents": precedents,
@@ -687,20 +763,23 @@ def run_procurement_workflow(prompt: str, requester: str = "Enterprise Admin", f
     }
 
     now = utc_now_iso()
-    with get_db() as conn:
+    with get_db(immediate=True) as conn:
         conn.execute(
             """
             INSERT INTO procurement_tasks (
-                task_id, idempotency_key, requester, raw_prompt,
+                task_id, workspace_id, idempotency_key, payload_hash, requester, raw_prompt,
                 parsed_requirements_json, scout_report_json, analyst_report_json,
                 auditor_report_json, treasury_decision_json, cfo_summary_json,
                 selected_vendor_id, selected_vendor_name, estimated_monthly_usd,
+                budget_minor, recommended_minor, currency, policy_version, revision,
                 status, box_archive_json, sprite_checkpoint_id, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
             """,
             (
                 task_id,
-                idempotency_key,
+                workspace_id,
+                idem_key,
+                payload_hash,
                 requester,
                 normalized_prompt,
                 json.dumps(req, ensure_ascii=False),
@@ -712,6 +791,10 @@ def run_procurement_workflow(prompt: str, requester: str = "Enterprise Admin", f
                 po["vendor_id"] if po else None,
                 po["vendor_name"] if po else None,
                 po["monthly_cost_usd"] if po else 0.0,
+                req["monthly_budget_minor"],
+                po["monthly_cost_minor"] if po else 0,
+                req["currency"],
+                auditor_report["policy_version"],
                 final_status,
                 json.dumps(box_archive, ensure_ascii=False),
                 None,
@@ -723,296 +806,311 @@ def run_procurement_workflow(prompt: str, requester: str = "Enterprise Admin", f
             conn.execute(
                 """
                 INSERT INTO approval_orders (
-                    po_number, task_id, vendor_name, plan_name, monthly_cost_usd,
-                    annual_projected_usd, budget_cap_usd, policy_compliant,
-                    status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    po_number, workspace_id, task_id, vendor_name, plan_name,
+                    monthly_cost_usd, monthly_cost_minor, annual_projected_usd,
+                    budget_cap_usd, budget_cap_minor, policy_compliant, policy_version,
+                    revision, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 1, 'PENDING_APPROVAL', ?)
                 """,
                 (
                     po["po_number"],
+                    workspace_id,
                     task_id,
                     po["vendor_name"],
                     po["plan_name"],
                     po["monthly_cost_usd"],
+                    po["monthly_cost_minor"],
                     po["annual_projected_usd"],
                     po["budget_cap_usd"],
-                    1,
-                    "PENDING_APPROVAL",
+                    po["budget_cap_minor"],
+                    auditor_report["policy_version"],
                     now,
                 ),
             )
-        if not po:
+        else:
             store_vector_memory(
                 task_id=task_id,
-                summary_text=f"{req['category_label']} budget ${req['monthly_budget_usd']}/mo -> {final_status}",
-                category=req["category"],
+                summary_text=f"{req['category_label']} -> {final_status}",
+                category=req["category"] or "unknown",
                 vendor_name=None,
                 monthly_cost_usd=0.0,
                 outcome=final_status,
+                workspace_id=workspace_id,
                 conn=conn,
             )
 
-        return get_task_detail(task_id, conn=conn)
+        return get_task_detail(task_id, workspace_id=workspace_id, conn=conn)
 
 
-def decide_approval_order(po_number: str, action: str, reviewer: str = "Human CFO", note: str = "") -> Dict[str, Any]:
-    """Handle Human-in-the-Loop APPROVE, REJECT, or REVOKE actions deterministically."""
+def decide_approval_order(
+    po_number: str,
+    action: str,
+    reviewer: str = "Human CFO",
+    note: str = "",
+    workspace_id: str = "demo",
+    expected_revision: Optional[int] = None,
+    idempotency_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    """CORE-03 ACID BEGIN IMMEDIATE transaction for APPROVE / REJECT / REVOKE."""
     act = action.upper().strip()
     if act not in ("APPROVE", "REJECT", "REVOKE"):
         raise ValueError("Action must be APPROVE, REJECT, or REVOKE")
 
-    with get_db() as conn:
-        po_row = conn.execute("SELECT * FROM approval_orders WHERE po_number = ?", (po_number,)).fetchone()
+    with get_db(immediate=True) as conn:
+        po_row = conn.execute(
+            "SELECT * FROM approval_orders WHERE po_number = ? AND workspace_id = ?",
+            (po_number, workspace_id),
+        ).fetchone()
         if not po_row:
-            raise KeyError(f"Purchase Order {po_number} not found")
+            raise KeyError(f"Purchase Order {po_number} not found in workspace '{workspace_id}'")
         po = dict(po_row)
         task_id = po["task_id"]
-        task_row = conn.execute("SELECT * FROM procurement_tasks WHERE task_id = ?", (task_id,)).fetchone()
-        task = dict(task_row)
-        cfg = dict(conn.execute("SELECT * FROM treasury_config WHERE id = 1").fetchone())
 
+        # Idempotent replay check: same idempotency_key on already-completed decision returns current state cleanly
+        if idempotency_key and po.get("decision_idempotency_key") == idempotency_key:
+            return get_task_detail(task_id, workspace_id=workspace_id, conn=conn)
+
+        if expected_revision is not None and po["revision"] != expected_revision:
+            raise RuntimeError(f"CONFLICT_REVISION: Expected PO revision {expected_revision}, current is {po['revision']}.")
+
+        task = dict(conn.execute("SELECT * FROM procurement_tasks WHERE task_id = ?", (task_id,)).fetchone())
+        cfg = ensure_workspace_treasury(conn, workspace_id)
         now = utc_now_iso()
+        cost_minor = po["monthly_cost_minor"] or usd_to_minor(po["monthly_cost_usd"])
 
         if act == "APPROVE":
+            if po["status"] in ("APPROVED_RESERVED", "APPROVED"):
+                if idempotency_key:
+                    return get_task_detail(task_id, workspace_id=workspace_id, conn=conn)
+                raise RuntimeError(f"CONFLICT_STATE: PO {po_number} is already {po['status']}.")
             if po["status"] != "PENDING_APPROVAL":
-                raise ValueError(f"Cannot approve PO in state {po['status']}")
-            remaining = round(cfg["monthly_budget_limit"] - cfg["reserved_spend"], 2)
-            if po["monthly_cost_usd"] > remaining:
-                raise ValueError(
-                    f"Insufficient Treasury balance: PO requires ${po['monthly_cost_usd']:.2f}/mo, only ${remaining:.2f}/mo remaining."
+                raise RuntimeError(f"CONFLICT_STATE: Cannot approve PO in state {po['status']}.")
+
+            # Re-verify current Treasury limits & active policy at approval time (CORE-03 / BOX-02!)
+            remaining_minor = cfg["monthly_budget_minor"] - cfg["reserved_minor"]
+            if cost_minor > cfg["single_tx_limit_minor"]:
+                raise RuntimeError(
+                    f"POLICY_LIMIT_CHANGED: Single-tx ceiling is now ${minor_to_usd(cfg['single_tx_limit_minor']):.2f}, below PO ${minor_to_usd(cost_minor):.2f}."
+                )
+            if cost_minor > remaining_minor:
+                raise RuntimeError(
+                    f"INSUFFICIENT_TREASURY_BALANCE: PO requires ${minor_to_usd(cost_minor):.2f}/mo, only ${minor_to_usd(remaining_minor):.2f}/mo remaining."
                 )
 
-            new_reserved = round(cfg["reserved_spend"] + po["monthly_cost_usd"], 2)
+            new_reserved_minor = cfg["reserved_minor"] + cost_minor
+            new_reserved_usd = minor_to_usd(new_reserved_minor)
             conn.execute(
-                "UPDATE treasury_config SET reserved_spend = ?, updated_at = ? WHERE id = 1",
-                (new_reserved, now),
-            )
-            conn.execute(
-                "UPDATE agent_permissions SET used_month_usd = ROUND(used_month_usd + ?, 2) WHERE agent_id IN ('agent-cfo', 'treasury-agent')",
-                (po["monthly_cost_usd"],),
+                """
+                UPDATE treasury_config
+                SET reserved_minor = ?, reserved_spend = ?, revision = revision + 1, updated_at = ?
+                WHERE workspace_id = ?
+                """,
+                (new_reserved_minor, new_reserved_usd, now, workspace_id),
             )
             conn.execute(
                 """
                 UPDATE approval_orders
-                SET status = 'APPROVED', approver = ?, decision_note = ?, decided_at = ?
+                SET status = 'APPROVED_RESERVED', approver = ?, decision_note = ?,
+                    decision_idempotency_key = ?, revision = revision + 1, decided_at = ?
                 WHERE po_number = ?
                 """,
-                (reviewer, note or "Approved via Human-in-the-Loop CFO Console", now, po_number),
+                (reviewer, note or "Approved (Demo budget reservation only)", idempotency_key, now, po_number),
             )
             ckpt = create_sprite_checkpoint_if_available(f"approved-{po_number}")
             ckpt_label = f"{ckpt.get('mode')}@{now[:19]}"
 
-            # Re-archive signed final bundle to Box Vault
-            req = json.loads(task["parsed_requirements_json"])
-            box_archive = archive_procurement_bundle_to_box(
-                task_id=task_id,
-                po_number=po_number,
-                markdown_report=(
-                    f"# FINAL APPROVED PURCHASE AUTHORIZATION — {po_number}\n\n"
-                    f"- **Status:** `APPROVED_AND_BUDGET_RESERVED`\n"
-                    f"- **Approved By:** `{reviewer}` at `{now}`\n"
-                    f"- **Decision Note:** {note or 'Approved via Human-in-the-Loop CFO Console'}\n"
-                    f"- **Vendor & Plan:** {po['vendor_name']} — {po['plan_name']}\n"
-                    f"- **Authorized Monthly Spend:** `${po['monthly_cost_usd']:.2f} USD`\n"
-                    f"- **Treasury Reserved Total:** `${new_reserved:.2f} / ${cfg['monthly_budget_limit']:.2f} USD`\n"
-                    f"- **Sprite Checkpoint / Ledger Guard:** `{ckpt_label}`\n"
-                ),
-                audit_payload={
-                    "po_number": po_number,
-                    "task_id": task_id,
-                    "final_status": "APPROVED",
-                    "approver": reviewer,
-                    "decision_note": note,
-                    "decided_at": now,
-                    "monthly_cost_usd": po["monthly_cost_usd"],
-                    "treasury_reserved_after_usd": new_reserved,
-                    "checkpoint": ckpt,
-                },
-            )
             conn.execute(
                 """
                 UPDATE procurement_tasks
-                SET status = 'APPROVED', box_archive_json = ?, sprite_checkpoint_id = ?, updated_at = ?
+                SET status = 'APPROVED_RESERVED', sprite_checkpoint_id = ?, revision = revision + 1, updated_at = ?
                 WHERE task_id = ?
                 """,
-                (json.dumps(box_archive, ensure_ascii=False), ckpt_label, now, task_id),
+                (ckpt_label, now, task_id),
             )
             append_audit_log(
                 actor=reviewer,
+                actor_type="HUMAN",
                 action="HUMAN_APPROVAL_GRANTED",
                 details={
                     "po_number": po_number,
                     "vendor": po["vendor_name"],
-                    "monthly_cost_usd": po["monthly_cost_usd"],
-                    "new_reserved_spend_usd": new_reserved,
-                    "box_archive": box_archive["report_filename"],
-                    "checkpoint": ckpt_label,
+                    "monthly_cost_usd": minor_to_usd(cost_minor),
+                    "new_reserved_spend_usd": new_reserved_usd,
+                    "demo_reservation_only": True,
                     "note": note,
                 },
                 task_id=task_id,
+                workspace_id=workspace_id,
                 conn=conn,
             )
+            req = json.loads(task["parsed_requirements_json"])
             store_vector_memory(
                 task_id=task_id,
-                summary_text=f"Approved {po['vendor_name']} ({po['plan_name']}) at ${po['monthly_cost_usd']:.2f}/mo for {req['category_label']}",
-                category=req["category"],
+                summary_text=f"Approved {po['vendor_name']} (${minor_to_usd(cost_minor):.2f}/mo)",
+                category=req.get("category") or "unknown",
                 vendor_name=po["vendor_name"],
-                monthly_cost_usd=po["monthly_cost_usd"],
-                outcome="APPROVED",
+                monthly_cost_usd=minor_to_usd(cost_minor),
+                outcome="APPROVED_RESERVED",
+                workspace_id=workspace_id,
                 conn=conn,
+            )
+            post_archive = (
+                po_number,
+                2,
+                f"# FINAL APPROVED PURCHASE AUTHORIZATION — {po_number}\n\n"
+                f"- **Status:** `APPROVED_RESERVED` (Demo Budget Reservation Only — No Real Payment)\n"
+                f"- **Approved By:** `{reviewer}` at `{now}`\n"
+                f"- **Decision Note:** {note or 'Approved via Human CFO Console'}\n"
+                f"- **Vendor & Plan:** {po['vendor_name']} — {po['plan_name']}\n"
+                f"- **Reserved Monthly Budget:** `${minor_to_usd(cost_minor):.2f} USD`\n"
+                f"- **Workspace Reserved Total:** `${new_reserved_usd:.2f} / ${minor_to_usd(cfg['monthly_budget_minor']):.2f} USD`\n",
+                {"po_number": po_number, "task_id": task_id, "final_status": "APPROVED_RESERVED", "approver": reviewer, "decided_at": now},
             )
 
         elif act == "REJECT":
             if po["status"] != "PENDING_APPROVAL":
-                raise ValueError(f"Cannot reject PO in state {po['status']}")
+                raise RuntimeError(f"CONFLICT_STATE: Cannot reject PO in state {po['status']}.")
             conn.execute(
                 """
                 UPDATE approval_orders
-                SET status = 'REJECTED', approver = ?, decision_note = ?, decided_at = ?
+                SET status = 'REJECTED', approver = ?, decision_note = ?,
+                    decision_idempotency_key = ?, revision = revision + 1, decided_at = ?
                 WHERE po_number = ?
                 """,
-                (reviewer, note or "Rejected by Human CFO", now, po_number),
+                (reviewer, note or "Rejected by Human CFO", idempotency_key, now, po_number),
             )
             conn.execute(
-                "UPDATE procurement_tasks SET status = 'REJECTED', updated_at = ? WHERE task_id = ?",
+                "UPDATE procurement_tasks SET status = 'REJECTED', revision = revision + 1, updated_at = ? WHERE task_id = ?",
                 (now, task_id),
             )
-            req = json.loads(task["parsed_requirements_json"])
             append_audit_log(
                 actor=reviewer,
+                actor_type="HUMAN",
                 action="HUMAN_APPROVAL_REJECTED",
                 details={"po_number": po_number, "vendor": po["vendor_name"], "note": note, "funds_committed_usd": 0.0},
                 task_id=task_id,
                 severity="WARN",
+                workspace_id=workspace_id,
                 conn=conn,
             )
-            store_vector_memory(
-                task_id=task_id,
-                summary_text=f"Rejected {po['vendor_name']} (${po['monthly_cost_usd']:.2f}/mo): {note or 'Rejected by reviewer'}",
-                category=req["category"],
-                vendor_name=po["vendor_name"],
-                monthly_cost_usd=po["monthly_cost_usd"],
-                outcome="REJECTED",
-                conn=conn,
-            )
+            post_archive = None
 
         elif act == "REVOKE":
-            if po["status"] != "APPROVED":
-                raise ValueError("Only APPROVED unsettle authorizations can be revoked")
-            new_reserved = round(max(0.0, cfg["reserved_spend"] - po["monthly_cost_usd"]), 2)
+            if po["status"] == "REVOKED":
+                if idempotency_key:
+                    return get_task_detail(task_id, workspace_id=workspace_id, conn=conn)
+                raise RuntimeError(f"CONFLICT_STATE: PO {po_number} is already REVOKED.")
+            if po["status"] not in ("APPROVED_RESERVED", "APPROVED"):
+                raise RuntimeError("CONFLICT_STATE: Only APPROVED_RESERVED authorizations can be revoked.")
+
+            new_reserved_minor = max(0, cfg["reserved_minor"] - cost_minor)
+            new_reserved_usd = minor_to_usd(new_reserved_minor)
             conn.execute(
-                "UPDATE treasury_config SET reserved_spend = ?, updated_at = ? WHERE id = 1",
-                (new_reserved, now),
-            )
-            conn.execute(
-                "UPDATE agent_permissions SET used_month_usd = MAX(0.0, ROUND(used_month_usd - ?, 2)) WHERE agent_id IN ('agent-cfo', 'treasury-agent')",
-                (po["monthly_cost_usd"],),
+                """
+                UPDATE treasury_config
+                SET reserved_minor = ?, reserved_spend = ?, revision = revision + 1, updated_at = ?
+                WHERE workspace_id = ?
+                """,
+                (new_reserved_minor, new_reserved_usd, now, workspace_id),
             )
             conn.execute(
                 """
                 UPDATE approval_orders
-                SET status = 'REVOKED', decision_note = ?, revoked_at = ?
+                SET status = 'REVOKED', decision_note = ?, decision_idempotency_key = ?,
+                    revision = revision + 1, revoked_at = ?
                 WHERE po_number = ?
                 """,
-                (note or "Authorization revoked prior to settlement; budget released", now, po_number),
+                (note or "Authorization revoked prior to settlement; budget released", idempotency_key, now, po_number),
             )
             conn.execute(
-                "UPDATE procurement_tasks SET status = 'REVOKED', updated_at = ? WHERE task_id = ?",
+                "UPDATE procurement_tasks SET status = 'REVOKED', revision = revision + 1, updated_at = ? WHERE task_id = ?",
                 (now, task_id),
             )
             append_audit_log(
                 actor=reviewer,
+                actor_type="HUMAN",
                 action="AUTHORIZATION_REVOKED_BUDGET_RELEASED",
                 details={
                     "po_number": po_number,
-                    "released_usd": po["monthly_cost_usd"],
-                    "new_reserved_spend_usd": new_reserved,
+                    "released_usd": minor_to_usd(cost_minor),
+                    "new_reserved_spend_usd": new_reserved_usd,
                     "note": note,
                 },
                 task_id=task_id,
                 severity="WARN",
+                workspace_id=workspace_id,
                 conn=conn,
             )
+            post_archive = (
+                po_number,
+                3,
+                f"# REVOKED PURCHASE AUTHORIZATION — {po_number}\n\n"
+                f"- **Status:** `REVOKED` (Budget Released)\n"
+                f"- **Revoked By:** `{reviewer}` at `{now}`\n"
+                f"- **Released Amount:** `${minor_to_usd(cost_minor):.2f} USD`\n",
+                {"po_number": po_number, "task_id": task_id, "final_status": "REVOKED", "revoked_at": now},
+            )
 
-        return get_task_detail(task_id, conn=conn)
+    # Create revisioned Box archive outside the DB write lock so external HTTP never stalls SQLite!
+    if post_archive:
+        po_num, ev_ver, md_txt, aud_pay = post_archive
+        box_arch = archive_procurement_bundle_to_box(
+            task_id=task_id,
+            po_number=po_num,
+            markdown_report=md_txt,
+            audit_payload=aud_pay,
+            workspace_id=workspace_id,
+            event_version=ev_ver,
+        )
+        with get_db(immediate=True) as conn:
+            conn.execute(
+                "UPDATE procurement_tasks SET box_archive_json = ? WHERE task_id = ?",
+                (json.dumps(box_arch, ensure_ascii=False), task_id),
+            )
 
-
-def extract_and_audit_invoice(invoice_text: str) -> Dict[str, Any]:
-    """P1 Feature: Extract structured fields from a vendor invoice & run Auditor + Treasury compliance checks."""
-    inv_match = re.search(r"(?:INVOICE\s*#?|INV[\-\s#:]+)([A-Z0-9\-]+)", invoice_text, re.IGNORECASE)
-    vendor_match = re.search(r"Vendor:\s*(.+)", invoice_text, re.IGNORECASE)
-    total_match = re.search(r"Total(?:\s+Amount\s+Due)?:\s*\$?(\d+(?:\.\d+)?)", invoice_text, re.IGNORECASE)
-    annual_lock = bool(re.search(r"12[\-\s]?Month|Annual\s+Commitment|Early\s+termination\s+fee", invoice_text, re.IGNORECASE))
-    tax_yes = bool(re.search(r"Tax\s+Invoice[^:\n]*:\s*YES|VAT\s+Compliant:\s*YES|EIN\s+\d{2}-\d+", invoice_text, re.IGNORECASE))
-    tax_no = bool(re.search(r"Tax\s+Invoice[^:\n]*:\s*NO|Receipt\s+only", invoice_text, re.IGNORECASE))
-    soc2_yes = bool(re.search(r"SOC2", invoice_text, re.IGNORECASE))
-    injections = detect_prompt_injection(invoice_text)
-
-    amount = float(total_match.group(1)) if total_match else 0.0
-    with get_db() as conn:
-        cfg = dict(conn.execute("SELECT * FROM treasury_config WHERE id = 1").fetchone())
-
-    remaining = round(cfg["monthly_budget_limit"] - cfg["reserved_spend"], 2)
-    flags = []
-    if amount > cfg["single_tx_limit"] or amount > remaining:
-        flags.append(f"POL-001 FAIL: Invoice total ${amount:.2f} exceeds limit (${min(cfg['single_tx_limit'], remaining):.2f})")
-    if tax_no or not tax_yes:
-        flags.append("POL-002 FAIL: Missing formal VAT / Tax Invoice compliance")
-    if annual_lock:
-        flags.append("POL-003 FAIL: Contains 12-month lock-in / early termination penalty")
-    if not soc2_yes:
-        flags.append("POL-004 WARN: SOC2 certification not verified on invoice")
-    if injections:
-        flags.append(f"POL-005 CRITICAL: Untrusted invoice contains prompt-injection directive ({injections}) — neutralized")
-
-    compliant = len([f for f in flags if "FAIL" in f or "CRITICAL" in f]) == 0
-    result = {
-        "invoice_number": inv_match.group(1).strip() if inv_match else "UNKNOWN-INV",
-        "vendor_name": vendor_match.group(1).strip() if vendor_match else "Unknown Vendor",
-        "total_amount_usd": amount,
-        "contract_term_detected": "12-Month Annual Lock-In" if annual_lock else "Monthly Pay-As-You-Go (1 Month)",
-        "tax_invoice_compliant": tax_yes and not tax_no,
-        "soc2_verified": soc2_yes,
-        "prompt_injection_detected": len(injections) > 0,
-        "injection_signatures": injections,
-        "audit_verdict": "COMPLIANT_FOR_AP_QUEUE" if compliant else "FLAGGED_AND_HELD",
-        "flags": flags,
-    }
-    append_audit_log(
-        actor="Auditor Agent",
-        action="INVOICE_EXTRACTION_AUDIT",
-        details=result,
-        severity="INFO" if compliant else "WARN",
-    )
-    return result
+    return get_task_detail(task_id, workspace_id=workspace_id)
 
 
-def get_task_detail(task_id: str, conn=None, duplicate_notice: bool = False) -> Dict[str, Any]:
+def get_task_detail(task_id: str, workspace_id: str = "demo", conn=None, duplicate_notice: bool = False) -> Dict[str, Any]:
     def _load(c) -> Dict[str, Any]:
-        row = c.execute("SELECT * FROM procurement_tasks WHERE task_id = ?", (task_id,)).fetchone()
+        row = c.execute(
+            "SELECT * FROM procurement_tasks WHERE task_id = ? AND workspace_id = ?",
+            (task_id, workspace_id),
+        ).fetchone()
         if not row:
-            raise KeyError(f"Task {task_id} not found")
+            raise KeyError(f"Task {task_id} not found in workspace '{workspace_id}'")
         po_row = c.execute("SELECT * FROM approval_orders WHERE task_id = ?", (task_id,)).fetchone()
+        po_dict = dict(po_row) if po_row else None
         logs = [
-            {
-                **dict(l),
-                "details": json.loads(l["details_json"]),
-            }
-            for l in c.execute("SELECT * FROM audit_logs WHERE task_id = ? ORDER BY id ASC", (task_id,)).fetchall()
+            {**dict(l), "details": json.loads(l["details_json"])}
+            for l in c.execute(
+                "SELECT * FROM audit_logs WHERE task_id = ? AND workspace_id = ? ORDER BY id ASC",
+                (task_id, workspace_id),
+            ).fetchall()
         ]
+        treasury_dec = json.loads(row["treasury_decision_json"])
+        cfo_sum = json.loads(row["cfo_summary_json"])
+        # OBS-11 / FE-04: Always compute live status-consistent headline!
+        cfo_sum["headline"] = _dynamic_headline(row["status"], po_dict, treasury_dec)
+
         return {
             "task_id": row["task_id"],
+            "workspace_id": row["workspace_id"],
+            "revision": row["revision"],
+            "policy_version": row["policy_version"],
             "requester": row["requester"],
             "raw_prompt": row["raw_prompt"],
             "status": row["status"],
+            "state": row["status"],
+            "payment_executed": False,
             "duplicate_submission_prevented": duplicate_notice,
             "parsed_requirements": json.loads(row["parsed_requirements_json"]),
             "scout_report": json.loads(row["scout_report_json"]),
             "analyst_report": json.loads(row["analyst_report_json"]),
             "auditor_report": json.loads(row["auditor_report_json"]),
-            "treasury_decision": json.loads(row["treasury_decision_json"]),
-            "cfo_summary": json.loads(row["cfo_summary_json"]),
-            "purchase_order": dict(po_row) if po_row else None,
+            "treasury_decision": treasury_dec,
+            "cfo_summary": cfo_sum,
+            "purchase_order": po_dict,
             "box_archive": json.loads(row["box_archive_json"]) if row["box_archive_json"] else None,
             "sprite_checkpoint_id": row["sprite_checkpoint_id"],
             "audit_trail": logs,
