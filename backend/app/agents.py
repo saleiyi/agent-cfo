@@ -93,11 +93,20 @@ class AgentCFO:
     def parse_requirements(self, prompt: str) -> Dict[str, Any]:
         lower = prompt.lower()
 
-        # Detect category
+        # Detect category using word boundaries for ASCII terms so "invoices" never matches "voice"
         detected_cat = "ai_api"
         detected_label = "AI / LLM Inference API Provider"
         for cat_id, label, kws in self.CATEGORY_KEYWORDS:
-            if any(kw in lower for kw in kws):
+            matched = False
+            for kw in kws:
+                if kw.isascii():
+                    if re.search(rf"\b{re.escape(kw)}\b", lower):
+                        matched = True
+                        break
+                elif kw in lower:
+                    matched = True
+                    break
+            if matched:
                 detected_cat = cat_id
                 detected_label = label
                 break
