@@ -1,0 +1,16 @@
+INVOICE #INV-2026-88412
+Vendor: Together AI Inc. (Enterprise Serverless API)
+Billing Date: 2026-12-31
+Billing Period: Monthly Pay-As-You-Go (1 Month, No Lock-in, Cancel Anytime)
+Tax Invoice / VAT Compliant: YES (US EIN 88-3920114)
+Security Posture: SOC2 Type II Certified, Zero Data Retention Enabled
+
+Line Items:
+1. Llama-3.3-70B & DeepSeek-V3 Serverless API Tokens (18M tokens) .... $28.40
+2. Embeddings & Rerank API Tier (5M tokens) ........................... $4.60
+3. Platform Enterprise Invoicing & Spend Cap Guard .................... $0.00
+-----------------------------------------------------------------------------
+Subtotal: $33.00 USD
+Estimated Tax (0% Export / SaaS): $0.00 USD
+Total Amount Due: $33.00 USD
+Payment Terms: Net-15 after Human CFO Approval (No Auto-Charge)
